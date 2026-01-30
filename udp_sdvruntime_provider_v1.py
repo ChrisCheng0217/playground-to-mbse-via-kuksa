@@ -146,7 +146,6 @@ async def subscribe_targets(client: VSSClient, signals: List[Dict[str, Any]]) ->
     """
     Subscribe to TARGET values for signals having udp_send and forward updates to UDP.
     """
- 
 
     entries = []
     by_path: Dict[str, Dict[str, Any]] = {}

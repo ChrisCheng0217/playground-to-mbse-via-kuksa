@@ -1,0 +1,23 @@
+broker:
+  host: 127.0.0.1
+  port: 55555
+  tls:
+    enabled: false
+
+signals:
+
+  - in_path: Vehicle.Modelica.Interface.Ingress
+    dtype: uint8
+    udp_listen: "0.0.0.0:50000"
+
+  - out_path: Vehicle.Modelica.Interface.Egress
+    dtype: uint8
+    udp_send: "127.0.0.1:50001"
+
+  - in_path: Vehicle.Cabin.Door.Row1.DriverSide.Window.Position
+    dtype: uint8
+    udp_listen: "0.0.0.0:50002"
+
+  - out_path: Vehicle.Cabin.Door.Row1.DriverSide.Shade.Position
+    dtype: uint8
+    udp_send: "127.0.0.1:50003"

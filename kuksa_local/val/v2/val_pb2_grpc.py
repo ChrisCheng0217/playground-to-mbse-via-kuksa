@@ -3,7 +3,7 @@
 import grpc
 import warnings
 
-from kuksa.val.v2 import val_pb2 as kuksa_dot_val_dot_v2_dot_val__pb2
+from kuksa_local.val.v2 import val_pb2 as kuksa_dot_val_dot_v2_dot_val__pb2
 
 GRPC_GENERATED_VERSION = '1.74.0'
 GRPC_VERSION = grpc.__version__
