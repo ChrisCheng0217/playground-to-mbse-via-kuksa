@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from kuksa_client.grpc.aio import VSSClient, Datapoint
 from kuksa_client.grpc import SubscribeEntry, View, Field
 
+
 # ----------------------
 # Config
 # ----------------------
@@ -33,6 +34,7 @@ def load_config(path: str) -> Dict[str, Any]:
 def parse_hostport(value: str) -> Tuple[str, int]:
     host, port = value.rsplit(":", 1)
     return host, int(port)
+
 
 # ----------------------
 # UDP value codec
@@ -81,11 +83,11 @@ def decode_value(dtype: str, data: bytes) -> Any:
             raise ValueError("need 1 byte")
         return bool(data[0])
     if dtype == "text":
-        # Return string as-is (symmetry with encode_value("text"))
         return data.decode("utf-8", errors="replace").strip()
     if dtype == "float_text":
         return float(data.decode("utf-8", errors="replace").strip())
     raise ValueError(f"Unsupported dtype for decode: {dtype}")
+
 
 # ----------------------
 # UDP sender (simple, per-send socket)
@@ -106,21 +108,22 @@ async def udp_send(dst: Tuple[str, int], payload: bytes) -> None:
     finally:
         transport.close()
 
+
 # ----------------------
-# UDP ingress -> publish CURRENT to Databroker
+# UDP ingress -> publish CURRENT to SDV Runtime
 # ----------------------
 
 class ListenAndPublish(asyncio.DatagramProtocol):
-    def __init__(self, client: VSSClient, path: str, dtype: str):
+    def __init__(self, client: VSSClient, in_path: str, dtype: str):
         self.client = client
-        self.path = path
+        self.in_path = in_path
         self.dtype = dtype
         self.transport: Optional[asyncio.DatagramTransport] = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
         sock = self.transport.get_extra_info("sockname")
-        logging.info("Listening UDP for %s on %s (dtype=%s)", self.path, sock, self.dtype)
+        logging.info("Listening UDP -> CURRENT for %s on %s (dtype=%s)", self.in_path, sock, self.dtype)
 
     def datagram_received(self, data: bytes, addr) -> None:
         asyncio.create_task(self._handle(data, addr))
@@ -129,75 +132,101 @@ class ListenAndPublish(asyncio.DatagramProtocol):
         try:
             value = decode_value(self.dtype, data)
         except Exception as e:
-            logging.warning("Decode failed for %s from %s: %s", self.path, addr, e)
+            logging.warning("Decode failed for %s from %s: %s", self.in_path, addr, e)
             return
 
         try:
-            await self.client.set_current_values({self.path: Datapoint(value)})
-            logging.debug("Published CURRENT %s = %r", self.path, value)
+            await self.client.set_current_values({self.in_path: Datapoint(value)})
+            logging.debug("Published CURRENT %s = %r", self.in_path, value)
         except Exception as e:
-            logging.exception("Publish CURRENT failed for %s: %s", self.path, e)
+            logging.exception("Publish CURRENT failed for %s: %s", self.in_path, e)
+
 
 # ----------------------
-# Subscribe TARGET -> forward to UDP
+# Subscribe CURRENT -> forward to UDP (egress)
 # ----------------------
 
-async def subscribe_targets(client: VSSClient, signals: List[Dict[str, Any]]) -> None:
+async def subscribe_currents_and_forward_udp(client: VSSClient, signals: List[Dict[str, Any]]) -> None:
     """
-    Subscribe to TARGET values for signals having udp_send and forward updates to UDP.
+    Subscribe to CURRENT values for signals having udp_send and forward updates to UDP.
+    Uses `out_path` if provided, otherwise falls back to `path`.
     """
 
-    entries = []
+    entries: List[SubscribeEntry] = []
     by_path: Dict[str, Dict[str, Any]] = {}
 
     for s in signals:
-        if s.get("udp_send"):
-            entries.append(
-                SubscribeEntry(
-                    path=s["path"],
-                    view=View.TARGET_VALUE,
-                    fields=[Field.VALUE],
-                )
+        udp_send_to = s.get("udp_send")
+        if not udp_send_to:
+            continue
+
+        # Prefer explicit out_path; fallback to path for backward compatibility
+        out_path = s.get("out_path") or s.get("path")
+        if not out_path:
+            raise SystemExit("Each signal with udp_send must have 'out_path' or 'path'")
+
+        entries.append(
+            SubscribeEntry(
+                path=out_path,
+                view=View.CURRENT_VALUE,   # ✅ external UDP uses CURRENT
+                fields=[Field.VALUE],
             )
-            by_path[s["path"]] = s
+        )
+        # We key by subscription path (out_path), since that's what updates will carry
+        by_path[out_path] = s
 
     if not entries:
-        logging.info("No TARGET subscriptions configured.")
-        # keep task alive (optional), or return
+        logging.info("No CURRENT subscriptions configured for UDP egress.")
         while True:
             await asyncio.sleep(3600)
 
-    logging.info("Subscribing to %d TARGET signals", len(entries))
+    logging.info("Subscribing to %d CURRENT signals for UDP egress", len(entries))
 
-    # kuksa_client versions differ: some have subscribe_v2, some have subscribe.
     subscribe_v2 = getattr(client, "subscribe_v2", None)
     aiter = subscribe_v2(entries=entries) if callable(subscribe_v2) else client.subscribe(entries=entries)
 
     async for batch in aiter:
-        # Normalize updates list across versions
         updates_iter = getattr(batch, "updates", None)
         if updates_iter is None:
             updates_iter = batch if isinstance(batch, (list, tuple)) else [batch]
 
         for u in updates_iter:
-            # Different SDK versions store path/datapoint slightly differently
-            path = getattr(u, "path", None) or getattr(getattr(u, "entry", None), "path", None)
-            dp = getattr(u, "datapoint", None) or getattr(getattr(u, "entry", None), "datapoint", None)
+            entry = getattr(u, "entry", None)
+            path = getattr(u, "path", None) or getattr(entry, "path", None)
+
+            # Normalize value across SDK versions
+            dp = getattr(u, "datapoint", None) or getattr(entry, "datapoint", None)
             val = getattr(dp, "value", None) if dp is not None else None
+            if val is None:
+                val = getattr(entry, "value", None) if entry is not None else None
 
             if not path or path not in by_path or val is None:
                 continue
 
+            # If val is a Datapoint wrapper, unwrap to its raw value
+            if hasattr(val, "value") and not isinstance(val, (int, float, str, bytes, bool)):
+                val = getattr(val, "value")
+
+            # If protobuf oneof, unwrap it (e.g., value.uint32)
+            if hasattr(val, "WhichOneof"):
+                field = val.WhichOneof("value")
+                val = getattr(val, field) if field else None
+                if val is None:
+                    continue
+
             s = by_path[path]
+            dtype = s.get("dtype", "float32le")
+
             try:
-                payload = encode_value(s["dtype"], val)
+                payload = encode_value(dtype, val)
             except Exception as e:
-                logging.warning("Encode failed for %s (val=%r, dtype=%s): %s", path, val, s.get("dtype"), e)
+                logging.warning("Encode failed for %s (val=%r, dtype=%s): %s", path, val, dtype, e)
                 continue
 
             dst = parse_hostport(s["udp_send"])
             await udp_send(dst, payload)
-            logging.info("TARGET → UDP %s = %r -> %s", path, val, s["udp_send"])
+            logging.info("CURRENT -> UDP %s = %r -> %s", path, val, s["udp_send"])
+
 
 # ----------------------
 # Main
@@ -223,34 +252,43 @@ async def run(config_path: str) -> None:
 
     client = VSSClient(host, port, token=token, **tls_kwargs)
     await client.connect()
-    logging.info("Connected to Databroker at %s:%d", host, port)
+    logging.info("Connected to SDV Runtime at %s:%d (KUKSA VAL v1)", host, port)
 
     signals = cfg.get("signals", [])
 
-    # 1) UDP listeners: ingress -> CURRENT
+    # 1) UDP listeners: ingress -> CURRENT (optional)
     loop = asyncio.get_running_loop()
     listeners = 0
     for s in signals:
-        if s.get("udp_listen"):
-            h, p = parse_hostport(s["udp_listen"])
-            await loop.create_datagram_endpoint(
-                lambda s=s: ListenAndPublish(client, s["path"], s["dtype"]),
-                local_addr=(h, p),
-            )
-            listeners += 1
+        udp_listen = s.get("udp_listen")
+        if not udp_listen:
+            continue
+
+        in_path = s.get("in_path") or s.get("path")
+        if not in_path:
+            raise SystemExit("Each signal with udp_listen must have 'in_path' or 'path'")
+
+        h, p = parse_hostport(udp_listen)
+        await loop.create_datagram_endpoint(
+            lambda s=s, in_path=in_path: ListenAndPublish(client, in_path, s["dtype"]),
+            local_addr=(h, p),
+        )
+        listeners += 1
+
     logging.info("Started %d UDP listeners (UDP -> CURRENT)", listeners)
 
-    # 2) TARGET subscriptions: egress -> UDP
-    sub_task = asyncio.create_task(subscribe_targets(client, signals))
+    # 2) CURRENT subscriptions: egress -> UDP
+    sub_task = asyncio.create_task(subscribe_currents_and_forward_udp(client, signals))
 
     try:
         await sub_task
     finally:
         await client.disconnect()
-        logging.info("Disconnected.")
+        logging.info("Disconnected from SDV Runtime.")
+
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="UDP ⇄ KUKSA Databroker Bridge (v1 TARGET/CURRENT only)")
+    ap = argparse.ArgumentParser(description="Bidirectional UDP bridge for SDV Runtime (KUKSA VAL v1)")
     ap.add_argument("config", help="Path to config (YAML or JSON)")
     ap.add_argument("--log-level", default=os.getenv("LOG_LEVEL", "INFO"))
     args = ap.parse_args()
@@ -264,6 +302,7 @@ def main() -> None:
         asyncio.run(run(args.config))
     except KeyboardInterrupt:
         pass
+
 
 if __name__ == "__main__":
     main()
